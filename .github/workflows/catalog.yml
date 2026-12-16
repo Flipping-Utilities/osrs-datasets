@@ -1,0 +1,44 @@
+name: Recipe catalog
+
+on:
+  pull_request:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: catalog.json is built from the sources
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Builder tests
+        run: python3 -m unittest -v test_build_catalog
+
+      # The catalog this change replaces: the PR's target branch, or master before the push. Ids, aliases and the
+      # version are checked against it too, so a stale branch or a revert can't take back what plugins already have.
+      - name: Fetch the published catalog
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          if [ -n "$BASE_SHA" ] && [ "$BASE_SHA" != "0000000000000000000000000000000000000000" ] \
+            && git fetch --no-tags --depth=1 origin "$BASE_SHA"; then
+            echo "BASELINE_REF=$BASE_SHA" >> "$GITHUB_ENV"
+          else
+            echo "No base commit: checking catalog.json against itself only"
+          fi
+
+      - name: catalog.json is up to date
+        run: python3 -I build_catalog.py --check ${BASELINE_REF:+--baseline-ref "$BASELINE_REF"}
