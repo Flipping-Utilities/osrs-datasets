@@ -36,7 +36,8 @@ In short:
 
 1. `node --experimental-strip-types update.ts` writes `newRecipes.json` (old + brand-new recipes) and `brandnew.json`
    (only the new ones, for review). It reads parsed-osrs on GitHub.
-2. Review `brandnew.json`, then replace `recipes.json` with `newRecipes.json`.
+2. Only when the script finished without an error (it can fail after writing `brandnew.json`, leaving an older
+   `newRecipes.json` behind): review `brandnew.json`, then replace `recipes.json` with `newRecipes.json`.
 3. Edit `potions.json` by hand when a potion is added.
 4. Rebuild (below).
 
@@ -53,11 +54,15 @@ In short:
 ### Building
 
 ```sh
-python build_catalog.py [--mapping mapping.json] [--allow-removals] [--check]
+git fetch origin
+python build_catalog.py --baseline-ref origin/master [--mapping mapping.json] [--allow-removals] [--check]
 python -m unittest -v test_build_catalog
 ```
 
-Python 3 stdlib only. `--mapping` takes a wiki `/mapping` JSON to check the item names in `curated.json`.
+Python 3 stdlib only. `--baseline-ref` (or `--baseline <file>`) names the published catalog: ids and aliases are
+checked against it as well as against the committed `catalog.json`, and a content change always gets a version above
+both. CI passes the PR's target branch. `--mapping` takes a wiki `/mapping` JSON to check the item names in
+`curated.json`.
 
 What the builder does on top of `recipes.json`:
 
@@ -66,7 +71,7 @@ What the builder does on top of `recipes.json`:
 | #35 | thread counts 1/5 per craft |
 | #43 | potions from the unfinished potion and from the herb (3- and 4-dose, with vials), generated for every potion |
 | #70 | fish-offcut recipes mark the other outputs as by-products |
-| #80 | coins allowed on both sides |
+| #80 | coins allowed as an input or an output (a row with coins on both sides is skipped, like any item on both sides) |
 | — | elemental runes dropped only from spell recipes; zero-quantity components dropped; rows with no component left or an item on both sides skipped (listed on stderr) |
 
 Generated: decants for every ordered dose pair, potion chains, divine potions. Recipes with the same item sets collapse
@@ -75,8 +80,10 @@ first and become `flexible` with a note).
 
 It **fails** (exit 2, nothing written) when:
 
-- an id of the committed `catalog.json` disappears without an alias in `curated.json` (unless `--allow-removals`);
+- an id of the committed or published catalog disappears without an alias in `curated.json` (unless
+  `--allow-removals`, which CI never passes);
 - an alias was dropped, points to an id that isn't in the catalog, or names an id that is still in the catalog;
+- a curated recipe has a missing or non-positive quantity, a by-product input, or only by-product outputs;
 - two curated recipes share an id.
 
 It **warns** (`REVIEW ...`) about upstream take-apart recipes that look reversed: a `dismantle`/`set` recipe whose outputs
@@ -85,8 +92,11 @@ each one by hand: keep it when it's real, or add its id to `drop` (with an alias
 
 ### Publishing
 
-1. Change `recipes.json` / `potions.json` / `curated.json`, run `python build_catalog.py`, commit `catalog.json` with them.
-2. Open a PR. CI (`.github/workflows/catalog.yml`) runs the tests and `build_catalog.py --check`, which fails when the
-   committed `catalog.json` is not what the sources produce.
+1. Change `recipes.json` / `potions.json` / `curated.json`, run `python build_catalog.py --baseline-ref origin/master`,
+   commit `catalog.json` with them.
+2. Open a PR. CI (`.github/workflows/catalog.yml`) runs the tests and `build_catalog.py --check` against the target
+   branch's catalog. It fails when the committed `catalog.json` is not what the sources produce, drops a published id
+   or alias, or doesn't move the version above the published one. If `master` moved meanwhile, merge it and rebuild.
+   To roll back, revert the inputs and rebuild: the old content comes back under a new, higher version.
 3. Merge to `master`: that's the release. Plugins download it within about 6 hours.
 4. The next plugin release compiles in the new copy: `./gradlew refreshRecipeCatalog` in the plugin repo.

@@ -1,4 +1,4 @@
-"""Tests for build_catalog.py on small fixtures (stdlib unittest): python -I -m unittest -v test_build_catalog"""
+"""Tests for build_catalog.py on small fixtures (stdlib unittest): python -m unittest -v test_build_catalog"""
 import contextlib
 import io
 import json
@@ -85,7 +85,7 @@ class BuilderTest(unittest.TestCase):
         self.write('recipes.json', UPSTREAM[1:])
         code, err = self.run_builder()
         self.assertEqual(code, 2)
-        self.assertIn('ids removed without an alias', err)
+        self.assertIn('removed without an alias', err)
         self.assertIn('r:1.2>3', self.ids())  # nothing written
 
         self.assertEqual(self.run_builder('--allow-removals')[0], 0)
@@ -130,6 +130,95 @@ class BuilderTest(unittest.TestCase):
         changed[0]['name'] = 'Making Better widget'
         self.write('recipes.json', changed)
         self.assertEqual(self.run_builder('--check')[0], 1)
+
+    def published(self):
+        """Copies the current catalog.json aside, as the published one."""
+        path = os.path.join(self.root, 'published.json')
+        shutil.copy(os.path.join(self.root, 'catalog.json'), path)
+        return path
+
+    def test_a_branch_cannot_drop_what_was_published_since(self):
+        # the branch started from a catalog without Gadget; master has published it since
+        self.write('recipes.json', UPSTREAM[:1])
+        self.run_builder()
+        branch = self.text()
+        self.write('recipes.json', UPSTREAM)
+        self.run_builder()
+        published = self.published()
+        with open(os.path.join(self.root, 'catalog.json'), 'w', encoding='utf8', newline='\n') as f:
+            f.write(branch)
+        self.write('recipes.json', UPSTREAM[:1])
+        self.assertEqual(self.run_builder('--check')[0], 0)  # consistent with itself
+        code, err = self.run_builder('--check', '--baseline', published)
+        self.assertEqual(code, 2)
+        self.assertIn('ids of the published catalog removed without an alias', err)
+        self.assertIn('r:1.5>4', err)
+
+    def test_a_revert_goes_above_the_published_version(self):
+        self.run_builder()  # v1
+        old = self.text()
+        changed = json.loads(json.dumps(UPSTREAM))
+        changed[0]['inputs'][1]['quantity'] = 3
+        self.write('recipes.json', changed)
+        self.run_builder()  # v2, published
+        published = self.published()
+        # revert both the inputs and catalog.json to v1
+        self.write('recipes.json', UPSTREAM)
+        with open(os.path.join(self.root, 'catalog.json'), 'w', encoding='utf8', newline='\n') as f:
+            f.write(old)
+        self.assertEqual(self.run_builder('--check')[0], 0)
+        self.assertEqual(self.run_builder('--check', '--baseline', published)[0], 1)
+        self.assertEqual(self.run_builder('--baseline', published)[0], 0)
+        self.assertEqual(self.catalog()['version'], 3)
+        self.assertEqual(self.run_builder('--check', '--baseline', published)[0], 0)
+
+    def test_a_hand_lowered_version_fails_the_check_against_the_published_one(self):
+        self.run_builder()
+        changed = json.loads(json.dumps(UPSTREAM))
+        changed[0]['inputs'][1]['quantity'] = 3
+        self.write('recipes.json', changed)
+        self.run_builder()  # v2
+        published = self.published()
+        cat = self.catalog()
+        lowered = self.text().replace('"version": 2,', '"version": 1,')
+        with open(os.path.join(self.root, 'catalog.json'), 'w', encoding='utf8', newline='\n') as f:
+            f.write(lowered)
+        self.assertEqual(self.run_builder('--check', '--baseline', published)[0], 1)
+        self.assertEqual(cat['version'], 2)
+
+    def test_an_unchanged_branch_keeps_the_published_version(self):
+        self.run_builder()
+        published = self.published()
+        self.assertEqual(self.run_builder('--check', '--baseline', published)[0], 0)
+
+    def test_a_branch_bump_survives_until_the_published_catalog_catches_up(self):
+        self.run_builder()
+        published = self.published()  # v1
+        changed = json.loads(json.dumps(UPSTREAM))
+        changed[0]['inputs'][1]['quantity'] = 3
+        self.write('recipes.json', changed)
+        self.run_builder('--baseline', published)
+        self.assertEqual(self.catalog()['version'], 2)
+        self.assertEqual(self.run_builder('--check', '--baseline', published)[0], 0)
+
+    def test_quantities_that_do_not_round_trip_as_decimals_stay_fractions(self):
+        self.assertEqual(build_catalog.q_json(build_catalog.Fraction(1, 2048)), '1/2048')
+        self.assertEqual(build_catalog.q_json(build_catalog.Fraction(1, 5)), 0.2)
+        self.assertEqual(build_catalog.q_json(build_catalog.Fraction(2, 3)), '2/3')
+
+    def test_rejects_invalid_curated_recipes(self):
+        bad = [
+            {'name': 'Zero', 'family': 'make', 'in': [{'id': 1, 'q': 0}], 'out': [{'id': 3, 'q': 1}]},
+            {'name': 'ByIn', 'family': 'make', 'in': [{'id': 1, 'q': 1, 'byproduct': True}], 'out': [{'id': 3, 'q': 1}]},
+            {'name': 'AllBy', 'family': 'make', 'in': [{'id': 1, 'q': 1}], 'out': [{'id': 3, 'q': 1, 'byproduct': True}]},
+            {'name': 'NoOut', 'family': 'make', 'in': [{'id': 1, 'q': 1}], 'out': []},
+        ]
+        for r in bad:
+            self.write('curated.json', dict(CURATED, recipes=[r]))
+            code, err = self.run_builder()
+            self.assertEqual(code, 2, r['name'])
+            self.assertIn(f'ERROR curated {r["name"]}', err)
+        self.assertFalse(os.path.exists(os.path.join(self.root, 'catalog.json')))
 
     def test_sources_are_git_blob_ids(self):
         self.run_builder()

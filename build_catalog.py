@@ -23,6 +23,7 @@ import argparse
 import hashlib
 import json
 import os
+import subprocess
 import sys
 from collections import OrderedDict, defaultdict
 from fractions import Fraction
@@ -64,9 +65,9 @@ def q_json(f):
         d //= 5
     if d == 1:  # terminating decimal
         s = format(float(f), '.10f').rstrip('0').rstrip('.')
-        assert Fraction(s) == f, (f, s)
-        return float(s) if '.' in s else int(s)
-    return f'{f.numerator}/{f.denominator}'
+        if Fraction(s) == f:
+            return float(s) if '.' in s else int(s)
+    return f'{f.numerator}/{f.denominator}'  # repeating, or too many decimals to round-trip (1/2048)
 
 
 def recipe_id(inputs, outputs, prefix='r'):
@@ -158,6 +159,28 @@ def normalise_upstream(r, dose_ids, problems):
         rec['note'] = '; '.join(OrderedDict.fromkeys(notes))
     rec['_legacy'] = {upstream_v1_key(r)}
     return rec
+
+
+def curated_problems(c):
+    """A curated recipe replaces upstream ones with the same id: refuse one the plugin would reject or misread."""
+    name = c.get('name') or c.get('id') or '?'
+    out = []
+    for side in ('in', 'out'):
+        if not c.get(side):
+            out.append(f'ERROR curated {name}: no "{side}" components')
+        for x in c.get(side) or []:
+            try:
+                q = q_parse(x['q'])
+            except (KeyError, ValueError, ZeroDivisionError):
+                out.append(f'ERROR curated {name}: item {x.get("id")} has no valid quantity')
+                continue
+            if q <= 0:
+                out.append(f'ERROR curated {name}: item {x["id"]} has quantity {x["q"]} (must be > 0)')
+            if side == 'in' and x.get('byproduct'):
+                out.append(f'ERROR curated {name}: input {x["id"]} is marked byproduct (outputs only)')
+    if c.get('out') and all(x.get('byproduct') for x in c['out']):
+        out.append(f'ERROR curated {name}: every output is a byproduct')
+    return out
 
 
 def curated_recipe(c):
@@ -430,6 +453,10 @@ def build(args, root=ROOT):
     dropped = {d['id'] if isinstance(d, dict) else d for d in curated.get('drop', [])}
     recipes = [r for r in recipes if r['id'] not in dropped]
     generated = decants(potions) + potion_chains(recipes, potions) + divine(potions, curated.get('divine', {}))
+    for c in curated['recipes']:
+        problems.extend(curated_problems(c))
+    if any(p.startswith('ERROR') for p in problems):
+        return None, problems
     cur = [curated_recipe(c) for c in curated['recipes']]
 
     by_id = defaultdict(list)
@@ -452,25 +479,34 @@ def build(args, root=ROOT):
             problems.append(f'ERROR alias {old} -> {new}: target not in the catalog')
 
     previous = load_json(out) if os.path.exists(out) else None
-    if previous:
-        gone = {r['id'] for r in previous['recipes']} - ids - set(aliases)
+    # the published catalog (--baseline / --baseline-ref, CI passes the target branch's): ids and aliases are checked
+    # against it too, so a branch built on an older catalog can't drop what was published since
+    published = load_baseline(args, root, problems)
+    for label, ref in (('committed', previous), ('published', published)):
+        if not ref:
+            continue
+        gone = {r['id'] for r in ref['recipes']} - ids - set(aliases)
         if gone and not args.allow_removals:
-            problems.append('ERROR ids removed without an alias in curated.json: ' + ', '.join(sorted(gone)[:20]) +
-                            (f' (+{len(gone) - 20})' if len(gone) > 20 else ''))
-        prev_aliases = previous.get('aliases', {})
-        for old, new in prev_aliases.items():
+            problems.append(f'ERROR ids of the {label} catalog removed without an alias in curated.json: ' +
+                            ', '.join(sorted(gone)[:20]) + (f' (+{len(gone) - 20})' if len(gone) > 20 else ''))
+        for old in ref.get('aliases', {}):
             # an id back in the catalog resolves by itself: its alias may go (a retired id's alias never does)
             if old not in aliases and old not in ids:
-                problems.append(f'ERROR alias {old} was dropped from curated.json (aliases are permanent)')
+                problems.append(f'ERROR alias {old} of the {label} catalog was dropped from curated.json '
+                                f'(aliases are permanent)')
     for old in aliases:
         if old in ids:
             problems.append(f'ERROR alias {old} names a recipe that is in the catalog: remove the alias')
 
     h = content_hash(final, potions, aliases)
-    if previous and previous.get('hash') == h:
+    # unchanged content keeps its version; changed content goes above both the committed and the published version
+    # (a branch built on an older catalog, or a revert, must never publish a version plugins already passed)
+    if published and published.get('hash') == h:
+        version, built = published['version'], published['builtAt']
+    elif previous and previous.get('hash') == h and (not published or previous['version'] > published['version']):
         version, built = previous['version'], previous['builtAt']
     else:
-        version = (previous['version'] + 1) if previous else 1
+        version = max([c['version'] for c in (previous, published) if c] or [0]) + 1
         built = datetime.now(timezone.utc).strftime('%Y-%m-%d')
     problems.extend(direction_warnings(final, {r['id'] for r in cur}))
     families = defaultdict(int)
@@ -521,6 +557,21 @@ def direction_warnings(final, curated_ids=frozenset()):
     return out
 
 
+def load_baseline(args, root, problems):
+    if args.baseline:
+        return load_json(args.baseline)
+    if not args.baseline_ref:
+        return None
+    try:
+        text = subprocess.run(['git', 'show', f'{args.baseline_ref}:{OUT_FILE}'], cwd=root, check=True,
+                              capture_output=True).stdout.decode('utf8')
+    except subprocess.CalledProcessError as e:
+        problems.append(f'no {OUT_FILE} at {args.baseline_ref} ({e.stderr.decode("utf8", "replace").strip()}): '
+                        f'no published catalog to compare with')
+        return None
+    return json.loads(text)
+
+
 def git_blob_id(path):
     """The git blob id of a file as committed (LF line endings, see .gitattributes), like `git hash-object`."""
     with open(path, 'rb') as f:
@@ -544,6 +595,8 @@ def main(argv=None, root=ROOT):
     ap.add_argument('--mapping', help='wiki /mapping JSON, to check curated item names')
     ap.add_argument('--allow-removals', action='store_true')
     ap.add_argument('--check', action='store_true', help='fail if the committed catalog is stale')
+    ap.add_argument('--baseline', help='the published catalog.json, to check ids, aliases and version against')
+    ap.add_argument('--baseline-ref', help='git ref of the published catalog (e.g. origin/master), instead of --baseline')
     args = ap.parse_args(argv)
     out = os.path.join(root, OUT_FILE)
     cat, problems = build(args, root)
@@ -553,14 +606,23 @@ def main(argv=None, root=ROOT):
         sys.exit(2)
     text = dump(cat)
     if args.check:
-        cur = open(out, encoding='utf8').read() if os.path.exists(out) else ''
+        cur = ''
+        if os.path.exists(out):
+            with open(out, encoding='utf8') as f:
+                cur = f.read()
         if cur != text:
             print('catalog.json is stale: run python build_catalog.py and commit catalog.json', file=sys.stderr)
             sys.exit(1)
         print('catalog.json is up to date')
         return
-    with open(out, 'w', encoding='utf8', newline='\n') as f:
-        f.write(text)
+    tmp = out + '.tmp'
+    try:
+        with open(tmp, 'w', encoding='utf8', newline='\n') as f:
+            f.write(text)
+        os.replace(tmp, out)  # the old catalog stays until the new one is complete
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
     print(f'wrote {OUT_FILE}: version {cat["version"]}, {len(cat["recipes"])} recipes, '
           f'{len(cat["potions"])} potion groups, families {dict(cat["counts"])}')
 
