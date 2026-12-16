@@ -1,0 +1,5 @@
+__pycache__/
+*.pyc
+# update.ts outputs
+brandnew.json
+newRecipes.json

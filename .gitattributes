@@ -1,0 +1,6 @@
+# The catalog is published byte for byte (GitHub raw, the plugin's bundled copy): keep LF everywhere.
+*.json text eol=lf
+*.py text eol=lf
+*.ts text eol=lf
+*.md text eol=lf
+*.yml text eol=lf
